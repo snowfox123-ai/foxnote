@@ -2,7 +2,7 @@
 set -e
 
 NAME=foxnote
-VERSION="1.0.4"
+VERSION="1.0.5"
 ARCH=all
 PKG="build/${NAME}_${VERSION}_${ARCH}"
 

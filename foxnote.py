@@ -41,6 +41,10 @@ SESSION_FILE = os.path.join(CONFIG_DIR, "session.json")
 # FIX: 会话中内联保存未保存文档的单个内容上限（字节）
 MAX_INLINE_DRAFT = 512 * 1024
 
+# 历史文件（最近打开/保存过的文件）保存位置与数量上限
+HISTORY_FILE = os.path.join(CONFIG_DIR, "history.json")
+MAX_HISTORY = 20
+
 
 def _load_session():
     try:
@@ -58,6 +62,40 @@ def _save_session(data):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
         os.replace(tmp, SESSION_FILE)
+    except OSError:
+        pass
+
+
+def _load_history():
+    """返回历史文件路径列表，最近的在前。"""
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    items = data.get("files") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return []
+    result = []
+    for item in items:
+        if not isinstance(item, str) or not item:
+            continue
+        try:
+            path = os.path.abspath(item)
+        except (OSError, ValueError):
+            continue
+        if path not in result:
+            result.append(path)
+    return result[:MAX_HISTORY]
+
+
+def _save_history(files):
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        tmp = HISTORY_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"files": files}, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, HISTORY_FILE)
     except OSError:
         pass
 
@@ -294,6 +332,8 @@ class FoxNoteWindow(Gtk.ApplicationWindow):
         self.wrap = True
         self._pending_close = []
         self._last_sidebar_pos = 200
+        self.history = _load_history()
+        self.history_box = None
 
         self.set_default_size(950, 650)
         self.set_title(APP_NAME)
@@ -556,6 +596,16 @@ class FoxNoteWindow(Gtk.ApplicationWindow):
         side_box.append(add_btn("打印...", "document-print-symbolic", "app.print"))
         add_sep()
 
+        history_header = Gtk.Label()
+        history_header.set_markup("<b>历史文件</b>")
+        history_header.set_xalign(0)
+        history_header.set_margin_start(4)
+        side_box.append(history_header)
+        self.history_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        side_box.append(self.history_box)
+        self._refresh_history()
+        add_sep()
+
         side_box.append(add_btn("撤销", "edit-undo-symbolic", "app.undo"))
         side_box.append(add_btn("重做", "edit-redo-symbolic", "app.redo"))
         side_box.append(add_btn("剪切", "edit-cut-symbolic", "app.cut"))
@@ -613,6 +663,129 @@ class FoxNoteWindow(Gtk.ApplicationWindow):
         scrolled.set_child(side_box)
         scrolled.set_vexpand(True)
         return scrolled
+
+    # ------------------------------------------------------------------
+    # 历史文件
+    # ------------------------------------------------------------------
+    def _refresh_history(self):
+        box = self.history_box
+        if box is None:
+            return
+        child = box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            box.remove(child)
+            child = nxt
+
+        if not self.history:
+            empty = Gtk.Label(label="暂无历史记录")
+            empty.add_css_class("dim-label")
+            empty.set_xalign(0)
+            empty.set_margin_start(6)
+            box.append(empty)
+            return
+
+        for path in self.history:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+            row.set_halign(Gtk.Align.FILL)
+
+            open_btn = Gtk.Button()
+            open_btn.add_css_class("flat")
+            open_btn.set_hexpand(True)
+            open_btn.set_halign(Gtk.Align.FILL)
+            open_btn.set_tooltip_text(path)
+            content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            content.append(Gtk.Image.new_from_icon_name("document-open-symbolic"))
+            label = Gtk.Label(label=os.path.basename(path) or path)
+            label.set_xalign(0)
+            label.set_hexpand(True)
+            label.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            label.set_width_chars(6)
+            label.set_max_width_chars(18)
+            label.set_single_line_mode(True)
+            label.set_tooltip_text(path)
+            content.append(label)
+            open_btn.set_child(content)
+            open_btn.connect("clicked", lambda _b, p=path: self._open_history(p))
+            row.append(open_btn)
+
+            del_btn = Gtk.Button(icon_name="window-close-symbolic")
+            del_btn.add_css_class("flat")
+            del_btn.set_valign(Gtk.Align.CENTER)
+            del_btn.set_tooltip_text("从历史记录中删除")
+            del_btn.connect("clicked", lambda _b, p=path: self._remove_history(p))
+            row.append(del_btn)
+            box.append(row)
+
+    def _add_history(self, path):
+        """把文件放到历史记录最前面，并立即写入磁盘。"""
+        if not path:
+            return
+        try:
+            path = os.path.abspath(path)
+        except (OSError, ValueError):
+            return
+        history = [p for p in _load_history() if p != path]
+        history.insert(0, path)
+        self.history = history[:MAX_HISTORY]
+        _save_history(self.history)
+        self._refresh_history()
+
+    def _remove_history(self, path):
+        try:
+            path = os.path.abspath(path)
+        except (OSError, ValueError):
+            return
+        self.history = [p for p in _load_history() if p != path]
+        _save_history(self.history)
+        self._refresh_history()
+        self.status.set_text(f"已从历史记录中删除 {os.path.basename(path)}")
+
+    def _rename_history(self, old_path, new_path):
+        try:
+            old_abs = os.path.abspath(old_path)
+            new_abs = os.path.abspath(new_path)
+        except (OSError, ValueError):
+            return
+        updated = []
+        found = False
+        for p in _load_history():
+            if p == old_abs:
+                found = True
+                p = new_abs
+            if p not in updated:
+                updated.append(p)
+        if not found:
+            updated.insert(0, new_abs)
+        self.history = updated[:MAX_HISTORY]
+        _save_history(self.history)
+        self._refresh_history()
+
+    def _open_history(self, path):
+        if not path or not os.path.isfile(path):
+            self._show_error(
+                "文件不存在",
+                f"找不到历史文件：\n{path}\n\n它可能已被移动或删除。",
+            )
+            self.status.set_text("历史文件不存在")
+            return
+
+        # 该文件已经在标签页中打开时，直接切换过去
+        for doc in self.docs:
+            if doc.path and os.path.abspath(doc.path) == path:
+                page = self.notebook.page_num(doc.scrolled)
+                if page >= 0:
+                    self.notebook.set_current_page(page)
+                doc.view.grab_focus()
+                self._add_history(path)
+                return
+
+        try:
+            data, encoding = _read_text(path)
+        except OSError as ex:
+            self._show_error("打不开", str(ex))
+            return
+        self._open_path(path, data, encoding)
 
     def toggle_sidebar(self):
         reveal = not self.sidebar_revealer.get_reveal_child()
@@ -1011,7 +1184,9 @@ class FoxNoteWindow(Gtk.ApplicationWindow):
             except OSError as ex:
                 self._show_error("重命名失败", str(ex))
                 return
+            old_path = doc.path
             doc.path = new_path
+            self._rename_history(old_path, new_path)
             doc.update_language_for_path(new_path)
             doc.apply_style_scheme(self.dark)
         else:
@@ -1104,6 +1279,7 @@ class FoxNoteWindow(Gtk.ApplicationWindow):
         else:
             self._new_tab(path, data, encoding)
         self._update_title()
+        self._add_history(path)
         self.status.set_text(f"打开 {path}")
 
     def save_file(self):
@@ -1325,6 +1501,7 @@ class FoxNoteWindow(Gtk.ApplicationWindow):
         doc.apply_style_scheme(self.dark)
         self._update_tab_title(doc)
         self._update_title()
+        self._add_history(path)
         self.status.set_text(f"已保存到 {path}")
         return True
 
@@ -1658,4 +1835,3 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-
